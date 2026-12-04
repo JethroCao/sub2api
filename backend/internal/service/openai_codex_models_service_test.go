@@ -1388,10 +1388,13 @@ func TestBuildGroupConfiguredCodexModelsManifestUsesAdministratorConfiguration(t
 	require.EqualValues(t, 1_000_000, models[0]["context_window"])
 	require.Equal(t, codexModelsManifestBodyETag(manifest.Body), manifest.ETag)
 
+	// Generated manifests carry a weak ETag; the strong form of the same tag
+	// must still revalidate.
+	require.True(t, strings.HasPrefix(manifest.ETag, "W/"))
 	notModified, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(
 		context.Background(),
 		group,
-		"W/"+manifest.ETag,
+		strings.TrimPrefix(manifest.ETag, "W/"),
 	)
 	require.NoError(t, err)
 	require.True(t, configured)
@@ -4012,4 +4015,28 @@ func (r *codexModelsAccountStateRepo) GetByID(_ context.Context, id int64) (*Acc
 
 func (r splitCodexModelsAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
 	return &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, nil
+}
+
+func TestBuildCodexModelsManifestKimiK31Reasoning(t *testing.T) {
+	models := []string{"k3.1-pro", "k3.1-pro-highspeed", "kimi/K3.1-PRO", "k3", "k3.1", "k3.1-pro-preview", "custom-alias"}
+	body, err := BuildCodexModelsManifest(models)
+	require.NoError(t, err)
+	var manifest struct {
+		Models []configuredCodexModelDescriptor `json:"models"`
+	}
+	require.NoError(t, json.Unmarshal(body, &manifest))
+	require.Len(t, manifest.Models, len(models))
+	for i, model := range manifest.Models {
+		require.Equal(t, models[i], model.Slug)
+		require.NotNil(t, model.DefaultReasoningLevel)
+		if i < 3 {
+			require.Equal(t, "high", *model.DefaultReasoningLevel)
+			require.Equal(t, []string{"low", "high", "max"}, effortsFromConfiguredCodexLevels(model.SupportedReasoningLevels))
+		} else {
+			require.Equal(t, "none", *model.DefaultReasoningLevel)
+			require.Equal(t, []string{"none"}, effortsFromConfiguredCodexLevels(model.SupportedReasoningLevels))
+		}
+		require.Equal(t, int64(configuredCodexFallbackContext), model.ContextWindow)
+		require.Equal(t, []string{"text"}, model.InputModalities)
+	}
 }

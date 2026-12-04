@@ -176,8 +176,16 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 
 		account := selection.Account
+		if modErr := checkAccountModerationHook(ctx, account.ID); modErr != nil {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			return nil, modErr
+		}
 		if capabilityErr := s.checkLiveAccountSupported(ctx, account); capabilityErr != nil {
-			selection.ReleaseFunc()
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
 			excluded[account.ID] = struct{}{}
 			lastErr = capabilityErr
 			continue

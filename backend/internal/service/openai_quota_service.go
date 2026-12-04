@@ -229,7 +229,7 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 	// later durable writes. Never reconstruct it from a newer account row.
 	payload.sourceOwnerID = upstream.ownerID
 	payload.homeResultBinding = upstream.homeResultBinding
-	details := s.queryResetCreditDetails(callCtx, client, upstream, accountID)
+	details, _ := s.queryResetCreditDetails(callCtx, client, upstream, accountID)
 	if details != nil {
 		payload.autoResetCandidates = details.AutoResetCandidates
 		hasDetailCount := details.AvailableCount != nil
@@ -328,11 +328,13 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 	return nil
 }
 
-func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client *req.Client, upstream *openAIQuotaUpstreamSnapshot, accountID int64) *openAIRateLimitResetCreditDetails {
+// Details are best-effort, except that a rejected Home token must not authorize
+// a subsequent credit consumption with the same authentication snapshot.
+func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client *req.Client, upstream *openAIQuotaUpstreamSnapshot, accountID int64) (*openAIRateLimitResetCreditDetails, error) {
 	quotaHeaders, _, headerErr := s.buildQuotaSnapshotHeaders(ctx, accountID, upstream)
 	if headerErr != nil {
 		slog.Warn("openai_quota_reset_credit_details_auth_failed", "account_id", accountID, "error", headerErr)
-		return nil
+		return nil, nil
 	}
 	resp, err := client.R().
 		SetContext(ctx).
@@ -340,30 +342,35 @@ func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client
 		Get(chatGPTRateLimitCreditsURL)
 	if err != nil {
 		slog.Warn("openai_quota_reset_credit_details_failed", "account_id", accountID, "error", err)
-		return nil
+		return nil, nil
 	}
 	if !resp.IsSuccessState() {
 		s.recoverHomeQuota401(ctx, upstream, resp.StatusCode)
 		slog.Warn("openai_quota_reset_credit_details_failed", "account_id", accountID, "status", resp.StatusCode)
-		return nil
+		if upstream.homeAccount != nil && resp.StatusCode == http.StatusUnauthorized {
+			return nil, infraerrors.Newf(mapUpstreamStatus(resp.StatusCode), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d", resp.StatusCode)
+		}
+		return nil, nil
 	}
 
 	details, err := parseOpenAIRateLimitResetCreditDetails(resp.Bytes())
 	if err != nil {
 		slog.Warn("openai_quota_reset_credit_details_parse_failed", "account_id", accountID, "error", err)
 		if details.AvailableCount == nil {
-			return nil
+			return nil, nil
 		}
 	}
 	if details.AvailableCount == nil && !details.CreditListPresent {
-		return nil
+		return nil, nil
 	}
-	return &details
+	return &details, nil
 }
 
 // ResetCredit consumes one rate_limit_reset_credit for the given OpenAI account.
-// The redeem_request_id is auto-generated (uuid-like) — upstream uses it for
-// idempotency. Returns the consumed credit metadata so the UI can refresh.
+// It targets the credit that expires first when the credit details name it,
+// and otherwise lets upstream choose. The redeem_request_id is auto-generated
+// (uuid-like) — upstream uses it for idempotency. Returns the consumed credit
+// metadata so the UI can refresh.
 func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (*OpenAIQuotaResetResult, error) {
 	redeemRequestID, err := generateRedeemRequestID()
 	if err != nil {
@@ -419,6 +426,14 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	agentIdentity := upstream.homeAccount == nil && s.isAgentIdentityAccount(ctx, accountID)
+	if !targeted {
+		// A manual reset spends the credit that expires first, like the automatic reset.
+		details, err := s.queryResetCreditDetails(callCtx, client, upstream, accountID)
+		if err != nil {
+			return nil, err
+		}
+		creditID = earliestOpenAIResetCreditID(details)
+	}
 
 	var payload OpenAIQuotaResetResult
 	for recovered := false; ; {
@@ -428,7 +443,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		}
 		headers["content-type"] = "application/json"
 		body := map[string]string{"redeem_request_id": redeemRequestID}
-		if targeted {
+		if creditID != "" {
 			body["credit_id"] = creditID
 		}
 		resp, err := client.R().
